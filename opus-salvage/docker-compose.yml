@@ -1,0 +1,19 @@
+services:
+  opus-salvage:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: opus-salvage:latest
+    container_name: opus-salvage
+    ports:
+      - "8000:8000"
+    environment:
+      SALVAGE_DATA_DIR: /data
+      SALVAGE_FFMPEG: ffmpeg
+      SALVAGE_MAX_BYTES: "209715200"
+    volumes:
+      - salvage_data:/data
+    restart: unless-stopped
+
+volumes:
+  salvage_data:
