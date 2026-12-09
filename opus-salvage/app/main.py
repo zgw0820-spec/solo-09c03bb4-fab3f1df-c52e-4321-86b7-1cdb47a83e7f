@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
-import json
 import os
+import urllib.parse
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, UploadFile, File
 from fastapi.responses import FileResponse, JSONResponse
 
+from . import replacement as replacement_mod
 from . import salvage as salvage_mod
+from .replacement import ReplacementRejected
 from .salvage import HeaderRejected
 from .storage import JobMetrics, JobStore, Timer
 
@@ -26,14 +29,25 @@ def _store() -> JobStore:
     return JobStore(_data_dir())
 
 
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    # After a hard kill the source symlink and the manifest may disagree;
+    # reconcile every job before the first request is served.
+    _store().reconcile_all()
+    yield
+
+
 app = FastAPI(
     title="Ogg Opus Salvage Service",
-    version="1.0.0",
+    version="1.1.0",
     description=(
         "Accepts single-logical-stream mono Ogg Opus uploads, reports every "
-        "recoverable defect with byte offsets, and exposes the salvageable audio "
-        "as gap-free segments downloadable as 16-bit PCM WAV."
+        "recoverable defect with byte offsets, exposes the salvageable audio "
+        "as gap-free segments downloadable as 16-bit PCM WAV, and lets the "
+        "archive swap in a re-muxed (re-paginated, re-tagged) replacement as "
+        "long as its audio packets and decoded PCM stay sample-identical."
     ),
+    lifespan=lifespan,
 )
 
 
@@ -72,9 +86,7 @@ async def upload(file: UploadFile = File(..., description="mono Ogg Opus recordi
         )
 
     job_id, _jdir = store.create_job()
-    source = store.source_path(job_id)
-    with open(source, "wb") as fh:
-        fh.write(raw)
+    store.install_initial_source(job_id, raw)
     meter = store.disk_meter(job_id)
 
     metrics = JobMetrics(manifest_ms=parse_timer.elapsed_ms)
@@ -89,6 +101,7 @@ async def upload(file: UploadFile = File(..., description="mono Ogg Opus recordi
         "job_id": job_id,
         "filename": file.filename,
         "manifest": f"/jobs/{job_id}/manifest",
+        "original": f"/jobs/{job_id}/original",
         "report": {
             "source_size": report.source_size,
             "retained_packet_count": report.retained_packet_count,
@@ -110,7 +123,119 @@ def get_manifest(job_id: str) -> dict:
     store = _store()
     if not store.exists(job_id):
         raise HTTPException(status_code=404, detail=f"unknown job {job_id}")
+    # Finish any swap that a hard kill interrupted before serving state.
+    store.reconcile_job(job_id)
     return store.load_manifest(job_id)
+
+
+@app.get("/jobs/{job_id}/original", tags=["replacement"])
+def get_original(job_id: str):
+    """Download the *current* original (the confirmed replacement, once swapped)."""
+    store = _store()
+    if not store.exists(job_id):
+        raise HTTPException(status_code=404, detail=f"unknown job {job_id}")
+    store.reconcile_job(job_id)
+    manifest = store.load_manifest(job_id)
+    filename = manifest.get("current_source", {}).get(
+        "filename", manifest.get("source_filename", "source.ogg")
+    )
+    quoted = urllib.parse.quote(filename)
+    return FileResponse(
+        store.source_path(job_id),
+        media_type="audio/ogg",
+        filename=filename,
+        headers={"Content-Disposition": f'attachment; filename="{quoted}"; filename*=UTF-8\'\'{quoted}'},
+    )
+
+
+@app.post("/jobs/{job_id}/replacement", tags=["replacement"])
+async def submit_replacement(
+    job_id: str,
+    file: UploadFile = File(..., description="re-muxed mono Ogg Opus replacement"),
+) -> dict:
+    """Submit a re-packaged replacement for one job.
+
+    The candidate may change pagination and tags, but must be a complete
+    single-logical-stream mono Ogg Opus whose audio packets and decoded PCM
+    are identical to the current original.  On any rule violation the old
+    original and the manifest are left exactly as they were.
+    """
+    store = _store()
+    if not store.exists(job_id):
+        raise HTTPException(status_code=404, detail=f"unknown job {job_id}")
+    store.reconcile_job(job_id)
+
+    candidate = await file.read()
+    if len(candidate) == 0:
+        raise HTTPException(status_code=400, detail="uploaded file is empty")
+    if len(candidate) > MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"file is {len(candidate)} bytes, limit is {MAX_UPLOAD_BYTES} bytes",
+        )
+
+    current_bytes = store.source_path(job_id).read_bytes()
+    try:
+        current_info, candidate_info = replacement_mod.verify_replacement(
+            current_bytes, candidate
+        )
+    except ReplacementRejected as exc:
+        return JSONResponse(
+            status_code=422,
+            content={
+                "accepted": False,
+                "status": "rejected",
+                "job_id": job_id,
+                "filename": file.filename,
+                "reason": exc.reason,
+                "detail": exc.detail,
+                "defects": exc.defects,
+            },
+        )
+
+    # Re-run the salvage analysis so the refreshed manifest describes the new
+    # container (new pagination/tags) while its segment PCM stays unchanged.
+    report, _segments, _head, _tags = salvage_mod.salvage(candidate)
+    if report.defects or report.discarded_packet_count:
+        # verify_replacement already proved integrity; this is a defensive guard.
+        return JSONResponse(
+            status_code=422,
+            content={
+                "accepted": False,
+                "status": "rejected",
+                "job_id": job_id,
+                "filename": file.filename,
+                "reason": "container_defect",
+                "detail": "the replacement did not pass the salvage analysis as a defect-free stream",
+                "defects": report.defects,
+            },
+        )
+
+    filename = file.filename or f"replacement_v{store.current_version_number(job_id) + 1}.ogg"
+    manifest = store.commit_replacement(
+        job_id,
+        candidate,
+        filename,
+        report,
+        candidate_summary=candidate_info.to_summary(),
+        current_summary=current_info.to_summary(),
+    )
+    current = manifest["current_source"]
+    return {
+        "accepted": True,
+        "status": "replaced",
+        "job_id": job_id,
+        "filename": filename,
+        "version": current["version"],
+        "size": current["size"],
+        "sha256": current["sha256"],
+        "manifest": f"/jobs/{job_id}/manifest",
+        "original": f"/jobs/{job_id}/original",
+        "audio_packet_count": len(candidate_info.audio_packets),
+        "pcm_sample_count": candidate_info.pcm_sample_count,
+        "pagination_changed": candidate_info.page_count != current_info.page_count,
+        "tags_changed": candidate_info.opus_tags != current_info.opus_tags,
+    }
 
 
 @app.get("/jobs/{job_id}/segments/{index}/wav", tags=["salvage"])
@@ -144,10 +269,7 @@ def get_segment_wav(job_id: str, index: int):
     metrics["extra_disk_current_bytes"] = current
     metrics["extra_disk_peak_bytes"] = max(peak, metrics.get("extra_disk_peak_bytes", 0))
     manifest["metrics"] = metrics
-    tmp = store.manifest_path(job_id).with_suffix(".json.tmp")
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(manifest, fh, ensure_ascii=False, indent=2)
-    os.replace(tmp, store.manifest_path(job_id))
+    store.write_manifest(job_id, manifest)
 
     return FileResponse(
         path,

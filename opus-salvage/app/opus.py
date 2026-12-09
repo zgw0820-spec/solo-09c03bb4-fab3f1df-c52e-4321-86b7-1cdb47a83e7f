@@ -105,3 +105,23 @@ def structurally_valid(packet: bytes) -> bool:
         if packet[1] & 0x3F == 0:
             return False
     return True
+
+
+def build_opus_tags(vendor_string: str, comments: list[tuple[str, str]] | None = None) -> bytes:
+    """Build a conforming OpusTags comment header packet (RFC 7845 section 5).
+
+    Used to produce remuxed replacements whose *tags* differ while every audio
+    packet stays byte-identical.
+    """
+    vendor = vendor_string.encode("utf-8")
+    if len(vendor) > 0xFFFFFFFF:
+        raise OpusError("vendor string is too long")
+    out = bytearray(OPUS_TAGS_MAGIC)
+    out += len(vendor).to_bytes(4, "little") + vendor
+    out += len(comments or []).to_bytes(4, "little")
+    for key, value in comments or []:
+        comment = f"{key}={value}".encode("utf-8")
+        if len(comment) > 0xFFFFFFFF:
+            raise OpusError(f"comment {key!r} is too long")
+        out += len(comment).to_bytes(4, "little") + comment
+    return bytes(out)

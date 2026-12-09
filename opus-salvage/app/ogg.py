@@ -549,6 +549,8 @@ def build_ogg_stream(
     serial: int = 0x53414C56,
     pre_skip: int = 0,
     granule_bias: int = 0,
+    final_granule: int | None = None,
+    page_cap: int = 255,
 ) -> bytes:
     """Build a fresh, valid single-logical-stream Ogg Opus file.
 
@@ -556,6 +558,9 @@ def build_ogg_stream(
     The rebuilt header uses ``pre_skip``.  Audio page granule positions are
     written as ``granule_bias + cumulative_samples``; pass the same value as
     pre-skip when the rebuilt stream keeps the original encoder lead-in.
+    When ``final_granule`` is given it overrides the granule of the last audio
+    page, preserving a trimmed end-of-stream position so the decoded length
+    matches the original exactly.
     """
     import struct as _struct
 
@@ -583,7 +588,9 @@ def build_ogg_stream(
     completed_packets: set[int] = set()
     while pos < len(entries):
         chunk_start = pos
-        chunk = entries[pos : pos + 255]
+        # ``page_cap`` lets a remuxer shrink pages (re-pagination) while the
+        # 255-entry Ogg limit remains a hard upper bound.
+        chunk = entries[pos : pos + min(255, max(1, page_cap))]
         pos += len(chunk)
         lacing = [value for _idx, value in chunk]
 
@@ -610,8 +617,13 @@ def build_ogg_stream(
         )
         is_final = pos >= len(entries) and lacing[-1] < 255
         flags = (0x01 if starts_mid else 0) | (0x04 if is_final else 0)
+        page_granule = cumulative + granule_bias
+        if is_final and final_granule is not None:
+            # ``final_granule`` is expressed in the same coordinates as the
+            # running cumulative (i.e. excluding any granule bias).
+            page_granule = final_granule
         out += _encode_page(
-            lacing, bytes(payload), serial, seq, cumulative + granule_bias, flags
+            lacing, bytes(payload), serial, seq, page_granule, flags
         )
         seq += 1
     return bytes(out)
